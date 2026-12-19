@@ -1,0 +1,508 @@
+diff --git a/comfy/ldm/modules/attention.py b/comfy/ldm/modules/attention.py
+index e6500cff..34902fa5 100644
+--- a/comfy/ldm/modules/attention.py
++++ b/comfy/ldm/modules/attention.py
+@@ -283,12 +283,26 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
+     _, _, k_tokens = key.shape
+ 
+     mem_free_total, _ = model_management.get_free_memory(query.device, True)
++    dml = model_management.is_directml_enabled()
++    if dml:
++        dml_total = model_management.get_total_memory(query.device)
++        if dml_total >= int(9.5 * 1024 * 1024 * 1024):
++            mem_free_total = min(mem_free_total, 512 * 1024 * 1024)
++            chunk_sizes = [1024, 512, 256]
++        elif dml_total >= int(7.5 * 1024 * 1024 * 1024):
++            mem_free_total = min(mem_free_total, 272 * 1024 * 1024)
++            chunk_sizes = [512, 256]
++        else:
++            mem_free_total = min(mem_free_total, 160 * 1024 * 1024)
++            chunk_sizes = [256]
++    else:
++        chunk_sizes = [4096, 2048, 1024, 512, 256]
+ 
+     kv_chunk_size_min = None
+     kv_chunk_size = None
+     query_chunk_size = None
+ 
+-    for x in [4096, 2048, 1024, 512, 256]:
++    for x in chunk_sizes:
+         count = mem_free_total / (batch_x_heads * bytes_per_token * x * 4.0)
+         if count >= k_tokens:
+             kv_chunk_size = k_tokens
+@@ -296,7 +310,7 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
+             break
+ 
+     if query_chunk_size is None:
+-        query_chunk_size = 512
++        query_chunk_size = chunk_sizes[-1] if dml else 512
+ 
+     if mask is not None:
+         if len(mask.shape) == 2:
+diff --git a/comfy/ldm/modules/sub_quadratic_attention.py b/comfy/ldm/modules/sub_quadratic_attention.py
+index f982afc2..e770bd3d 100644
+--- a/comfy/ldm/modules/sub_quadratic_attention.py
++++ b/comfy/ldm/modules/sub_quadratic_attention.py
+@@ -67,13 +67,18 @@ def _summarize_chunk(
+         with torch.autocast(enabled=False, device_type = 'cuda'):
+             query = query.float()
+             key_t = key_t.float()
+-            attn_weights = torch.baddbmm(
+-                torch.empty(1, 1, 1, device=query.device, dtype=query.dtype),
+-                query,
+-                key_t,
+-                alpha=scale,
+-                beta=0,
+-            )
++            if model_management.is_directml_enabled():
++                attn_weights = torch.bmm(query * scale, key_t)
++            else:
++                attn_weights = torch.baddbmm(
++                    torch.empty(1, 1, 1, device=query.device, dtype=query.dtype),
++                    query,
++                    key_t,
++                    alpha=scale,
++                    beta=0,
++                )
++    elif model_management.is_directml_enabled():
++        attn_weights = torch.bmm(query * scale, key_t)
+     else:
+         attn_weights = torch.baddbmm(
+             torch.empty(1, 1, 1, device=query.device, dtype=query.dtype),
+@@ -148,13 +153,18 @@ def _get_attention_scores_no_kv_chunking(
+         with torch.autocast(enabled=False, device_type = 'cuda'):
+             query = query.float()
+             key_t = key_t.float()
+-            attn_scores = torch.baddbmm(
+-                torch.empty(1, 1, 1, device=query.device, dtype=query.dtype),
+-                query,
+-                key_t,
+-                alpha=scale,
+-                beta=0,
+-            )
++            if model_management.is_directml_enabled():
++                attn_scores = torch.bmm(query * scale, key_t)
++            else:
++                attn_scores = torch.baddbmm(
++                    torch.empty(1, 1, 1, device=query.device, dtype=query.dtype),
++                    query,
++                    key_t,
++                    alpha=scale,
++                    beta=0,
++                )
++    elif model_management.is_directml_enabled():
++        attn_scores = torch.bmm(query * scale, key_t)
+     else:
+         attn_scores = torch.baddbmm(
+             torch.empty(1, 1, 1, device=query.device, dtype=query.dtype),
+@@ -167,7 +177,10 @@ def _get_attention_scores_no_kv_chunking(
+     if mask is not None:
+         attn_scores += mask
+     try:
+-        attn_probs = attn_scores.softmax(dim=-1)
++        if model_management.is_directml_enabled() and attn_scores.shape[-1] == 1024:
++            attn_probs = torch.nn.functional.pad(attn_scores, (0, 1), value=torch.finfo(attn_scores.dtype).min).softmax(dim=-1)[:, :, :-1]
++        else:
++            attn_probs = attn_scores.softmax(dim=-1)
+         del attn_scores
+     except Exception as e:
+         model_management.raise_non_oom(e)
+diff --git a/comfy/model_management.py b/comfy/model_management.py
+index 222005b6..c53f9845 100644
+--- a/comfy/model_management.py
++++ b/comfy/model_management.py
+@@ -28,6 +28,8 @@ import platform
+ import weakref
+ import gc
+ import os
++import ctypes
++import ctypes.wintypes
+ from contextlib import contextmanager, nullcontext
+ import comfy.memory_management
+ import comfy.utils
+@@ -106,17 +108,87 @@ if args.deterministic:
+     logging.info("Using deterministic algorithms for pytorch")
+     torch.use_deterministic_algorithms(True, warn_only=True)
+ 
++def _directml_total_vram(device_idx, device_name=None):
++    default_mem = 1024 * 1024 * 1024
++    if platform.system() != "Windows":
++        return default_mem
++    factory = ctypes.c_void_p()
++    try:
++        iid = (ctypes.c_byte * 16)(0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87)
++        if ctypes.windll.dxgi.CreateDXGIFactory1(iid, ctypes.byref(factory)) != 0 or not factory.value:
++            return default_mem
++        vtbl = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
++        enum_adapters1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vtbl[12])
++        release_factory = ctypes.WINFUNCTYPE(ctypes.wintypes.ULONG, ctypes.c_void_p)(vtbl[2])
++
++        class _LUID(ctypes.Structure):
++            _fields_ = [("LowPart", ctypes.wintypes.DWORD), ("HighPart", ctypes.wintypes.LONG)]
++
++        class _DXGI_ADAPTER_DESC1(ctypes.Structure):
++            _fields_ = [
++                ("Description", ctypes.wintypes.WCHAR * 128),
++                ("VendorId", ctypes.wintypes.UINT),
++                ("DeviceId", ctypes.wintypes.UINT),
++                ("SubSysId", ctypes.wintypes.UINT),
++                ("Revision", ctypes.wintypes.UINT),
++                ("DedicatedVideoMemory", ctypes.c_size_t),
++                ("DedicatedSystemMemory", ctypes.c_size_t),
++                ("SharedSystemMemory", ctypes.c_size_t),
++                ("AdapterLuid", _LUID),
++                ("Flags", ctypes.wintypes.UINT),
++            ]
++
++        adapters = []
++        hw_idx = 0
++        i = 0
++        try:
++            while True:
++                adapter = ctypes.c_void_p()
++                if enum_adapters1(factory, i, ctypes.byref(adapter)) != 0:
++                    break
++                avtbl = ctypes.cast(ctypes.cast(adapter, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
++                get_desc1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGI_ADAPTER_DESC1))(avtbl[10])
++                release_adapter = ctypes.WINFUNCTYPE(ctypes.wintypes.ULONG, ctypes.c_void_p)(avtbl[2])
++                try:
++                    desc = _DXGI_ADAPTER_DESC1()
++                    if get_desc1(adapter, ctypes.byref(desc)) == 0 and not (desc.Flags & 2):
++                        adapters.append((hw_idx, desc.Description.strip(), int(desc.DedicatedVideoMemory)))
++                        hw_idx += 1
++                finally:
++                    release_adapter(adapter)
++                i += 1
++        finally:
++            release_factory(factory)
++
++        if device_name:
++            target = device_name.rstrip("\x00").strip().lower()
++            for _, desc_name, dedicated in adapters:
++                if dedicated > 0 and desc_name.lower() == target:
++                    return dedicated
++        for idx, _, dedicated in adapters:
++            if idx == device_idx and dedicated > 0:
++                return dedicated
++    except (OSError, AttributeError):
++        pass
++    return default_mem
++
+ directml_enabled = False
++directml_device_index = 0
++directml_total_memory = 1024 * 1024 * 1024
+ if args.directml is not None:
+     logging.warning("WARNING: torch-directml barely works, is very slow, has not been updated in over 1 year and might be removed soon, please don't use it, there are better options.")
+     import torch_directml
+     directml_enabled = True
+     device_index = args.directml
+     if device_index < 0:
++        device_index = torch_directml.default_device()
+         directml_device = torch_directml.device()
+     else:
+         directml_device = torch_directml.device(device_index)
+-    logging.info("Using directml with device: {}".format(torch_directml.device_name(device_index)))
++    directml_device_index = device_index
++    dml_name = torch_directml.device_name(device_index).rstrip("\x00").strip()
++    directml_total_memory = _directml_total_vram(device_index, dml_name)
++    logging.info("Using directml with device: {}".format(dml_name))
+     # torch_directml.disable_tiled_resources(True)
+     lowvram_available = False #TODO: need to find a way to get free memory in directml before this can be enabled by default.
+ 
+@@ -321,7 +393,7 @@ def get_total_memory(dev=None, torch_total_too=False):
+         mem_total_torch = mem_total
+     else:
+         if directml_enabled:
+-            mem_total = 1024 * 1024 * 1024 #TODO
++            mem_total = directml_total_memory
+             mem_total_torch = mem_total
+         elif is_intel_xpu():
+             stats = torch.xpu.memory_stats(dev)
+@@ -384,6 +456,10 @@ except AttributeError:
+ def is_oom(e):
+     if isinstance(e, OOM_EXCEPTION):
+         return True
++    if directml_enabled and isinstance(e, RuntimeError):
++        msg = str(e).lower()
++        if "not enough gpu video memory" in msg or "out of memory" in msg:
++            return True
+     if isinstance(e, ACCELERATOR_ERROR) and (getattr(e, 'error_code', None) == 2 or "out of memory" in str(e).lower()):
+         discard_cuda_async_error()
+         return True
+@@ -756,7 +832,7 @@ class LoadedModel:
+         return False
+ 
+     def model_unload(self, memory_to_free=None, unpatch_weights=True):
+-        if memory_to_free is not None:
++        if lowvram_available and memory_to_free is not None:
+             if memory_to_free < self.model.loaded_size():
+                 freed = self.model.partially_unload(self.model.offload_device, memory_to_free)
+                 if freed >= memory_to_free:
+@@ -806,6 +882,8 @@ if WINDOWS:
+ if args.reserve_vram is not None:
+     EXTRA_RESERVED_VRAM = args.reserve_vram * 1024 * 1024 * 1024
+     logging.debug("Reserving {}MB vram for other applications.".format(EXTRA_RESERVED_VRAM / (1024 * 1024)))
++elif directml_enabled:
++    EXTRA_RESERVED_VRAM = max(EXTRA_RESERVED_VRAM, min(1536 * 1024 * 1024, int(directml_total_memory * 0.12)))
+ 
+ def extra_reserved_memory():
+     return EXTRA_RESERVED_VRAM
+@@ -1036,7 +1114,7 @@ def unet_inital_load_device(parameters, dtype):
+     if vram_state == VRAMState.HIGH_VRAM or vram_state == VRAMState.SHARED:
+         return torch_dev
+ 
+-    if DISABLE_SMART_MEMORY or vram_state == VRAMState.NO_VRAM:
++    if DISABLE_SMART_MEMORY or vram_state == VRAMState.NO_VRAM or directml_enabled:
+         return cpu_dev
+ 
+     model_size = dtype_size(dtype) * parameters
+@@ -1137,6 +1215,8 @@ def text_encoder_offload_device():
+ def text_encoder_device():
+     if args.gpu_only:
+         return get_torch_device()
++    elif directml_enabled and directml_total_memory <= int(10.5 * 1024 * 1024 * 1024):
++        return torch.device("cpu")
+     elif vram_state in (VRAMState.HIGH_VRAM, VRAMState.NORMAL_VRAM) or comfy.memory_management.aimdo_enabled:
+         if should_use_fp16(prioritize_performance=False):
+             return get_torch_device()
+@@ -1671,8 +1751,10 @@ def get_free_memory(dev=None, torch_free_too=False):
+         mem_free_torch = mem_free_total
+     else:
+         if directml_enabled:
+-            mem_free_total = 1024 * 1024 * 1024 #TODO
+-            mem_free_torch = mem_free_total
++            idx = dev.index if (hasattr(dev, 'index') and dev.index is not None) else directml_device_index
++            mem_used = int(sum(torch_directml.gpu_memory(idx)) * 1_000_000)
++            mem_free_total = max(0, directml_total_memory - mem_used)
++            mem_free_torch = 0
+         elif is_intel_xpu():
+             stats = torch.xpu.memory_stats(dev)
+             mem_active = stats['active_bytes.all.current']
+@@ -1975,6 +2057,8 @@ def soft_empty_cache(force=False):
+         torch.cuda.synchronize()
+         torch.cuda.empty_cache()
+         torch.cuda.ipc_collect()
++    elif directml_enabled:
++        gc.collect()
+ 
+ def unload_all_models():
+     for device in get_all_torch_devices():
+diff --git a/comfy/sd.py b/comfy/sd.py
+index 4a0742e7..7efca429 100644
+--- a/comfy/sd.py
++++ b/comfy/sd.py
+@@ -1101,28 +1101,31 @@ class VAE:
+         with model_management.cuda_device_context(self.device):
+             try:
+                 memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
+-                model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+-                free_memory = self.patcher.get_free_memory(self.device)
+-                batch_number = int(free_memory / memory_used)
+-                batch_number = max(1, batch_number)
+-
+-                # Pre-allocate output for VAEs that support direct buffer writes
+-                preallocated = False
+-                if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
+-                    pixel_samples = torch.empty(self.first_stage_model.decode_output_shape(samples_in.shape), device=self.output_device, dtype=self.vae_output_dtype())
+-                    preallocated = True
+-
+-                for x in range(0, samples_in.shape[0], batch_number):
+-                    samples = samples_in[x:x + batch_number].to(device=self.device, dtype=self.vae_dtype)
+-                    if preallocated:
+-                        self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
+-                    else:
+-                        out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
+-                        if pixel_samples is None:
+-                            pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
+-                        pixel_samples[x:x+batch_number].copy_(out)
+-                        del out
+-                    self.process_output(pixel_samples[x:x+batch_number])
++                if model_management.is_directml_enabled() and (samples_in.ndim - 2) == 2 and not self.handles_tiling and self.extra_1d_channel is None and (memory_used + model_management.extra_reserved_memory() > self.patcher.get_free_memory(self.device)):
++                    do_tile = True
++                else:
++                    model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
++                    free_memory = self.patcher.get_free_memory(self.device)
++                    batch_number = int(free_memory / memory_used)
++                    batch_number = max(1, batch_number)
++
++                    # Pre-allocate output for VAEs that support direct buffer writes
++                    preallocated = False
++                    if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
++                        pixel_samples = torch.empty(self.first_stage_model.decode_output_shape(samples_in.shape), device=self.output_device, dtype=self.vae_output_dtype())
++                        preallocated = True
++
++                    for x in range(0, samples_in.shape[0], batch_number):
++                        samples = samples_in[x:x + batch_number].to(device=self.device, dtype=self.vae_dtype)
++                        if preallocated:
++                            self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
++                        else:
++                            out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
++                            if pixel_samples is None:
++                                pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
++                            pixel_samples[x:x+batch_number].copy_(out)
++                            del out
++                        self.process_output(pixel_samples[x:x+batch_number])
+             except Exception as e:
+                 model_management.raise_non_oom(e)
+                 logging.warning("Warning: Ran out of memory when regular VAE decoding, retrying with tiled VAE decoding.")
+@@ -1143,7 +1146,19 @@ class VAE:
+                         overlap = tile // 4
+                         pixel_samples = self._decode_tiled_owned(samples_in, tile_x=tile, tile_y=tile, overlap=overlap)
+                     else:
+-                        pixel_samples = self.decode_tiled_(samples_in)
++                        mem_shape = (samples_in.shape[0], samples_in.shape[1], min(samples_in.shape[2], 64), min(samples_in.shape[3], 64))
++                        model_management.load_models_gpu([self.patcher], memory_required=self.memory_used_decode(mem_shape, self.vae_dtype), force_full_load=self.disable_offload)
++                        retry_small_tile = False
++                        try:
++                            pixel_samples = self.decode_tiled_(samples_in)
++                        except Exception as e:
++                            if not model_management.is_directml_enabled():
++                                raise
++                            model_management.raise_non_oom(e)
++                            retry_small_tile = True
++                        if retry_small_tile:
++                            comfy.model_management.soft_empty_cache()
++                            pixel_samples = self.decode_tiled_(samples_in, tile_x=32, tile_y=32, overlap=8)
+                 elif dims == 3:
+                     tile = 256 // self.spacial_compression_decode()
+                     overlap = tile // 4
+@@ -1157,9 +1172,13 @@ class VAE:
+ 
+     def decode_tiled(self, samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+         self.throw_exception_if_invalid()
+-        memory_used = self.memory_used_decode(samples.shape, self.vae_dtype) #TODO: calculate mem required for tile
+-        model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+         dims = samples.ndim - 2
++        if dims == 2 and not self.handles_tiling and self.extra_1d_channel is None:
++            mem_shape = (samples.shape[0], samples.shape[1], min(samples.shape[2], tile_y or 64), min(samples.shape[3], tile_x or 64))
++        else:
++            mem_shape = samples.shape
++        memory_used = self.memory_used_decode(mem_shape, self.vae_dtype)
++        model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+         args = {}
+         if tile_x is not None:
+             args["tile_x"] = tile_x
+@@ -1175,7 +1194,22 @@ class VAE:
+                 args.pop("tile_y")
+                 output = self.decode_tiled_1d(samples, **args)
+             elif dims == 2:
+-                output = self.decode_tiled_(samples, **args)
++                retry_small_tile = False
++                try:
++                    output = self.decode_tiled_(samples, **args)
++                except Exception as e:
++                    tx = tile_x or 64
++                    ty = tile_y or 64
++                    if not model_management.is_directml_enabled() or (tx <= 32 and ty <= 32):
++                        raise
++                    model_management.raise_non_oom(e)
++                    retry_small_tile = True
++                if retry_small_tile:
++                    comfy.model_management.soft_empty_cache()
++                    tx = tile_x or 64
++                    ty = tile_y or 64
++                    ov = overlap if overlap is not None else 8
++                    output = self.decode_tiled_(samples, tile_x=max(32, tx // 2), tile_y=max(32, ty // 2), overlap=min(ov, max(8, min(tx, ty) // 8)))
+             elif dims == 3:
+                 if overlap_t is None:
+                     args["overlap"] = (1, overlap, overlap)
+@@ -1201,22 +1235,25 @@ class VAE:
+         with model_management.cuda_device_context(self.device):
+             try:
+                 memory_used = self.memory_used_encode(pixel_samples.shape, self.vae_dtype)
+-                model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+-                free_memory = self.patcher.get_free_memory(self.device)
+-                batch_number = int(free_memory / max(1, memory_used))
+-                batch_number = max(1, batch_number)
+-                samples = None
+-                for x in range(0, pixel_samples.shape[0], batch_number):
+-                    pixels_in = self.process_input(pixel_samples[x:x + batch_number]).to(self.vae_dtype)
+-                    if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
+-                        out = self.first_stage_model.encode(pixels_in, device=self.device)
+-                    else:
+-                        pixels_in = pixels_in.to(self.device)
+-                        out = self.first_stage_model.encode(pixels_in)
+-                    out = out.to(self.output_device).to(dtype=self.vae_output_dtype())
+-                    if samples is None:
+-                        samples = torch.empty((pixel_samples.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
+-                    samples[x:x + batch_number] = out
++                if model_management.is_directml_enabled() and self.latent_dim == 2 and not self.handles_tiling and self.extra_1d_channel is None and (memory_used + model_management.extra_reserved_memory() > self.patcher.get_free_memory(self.device)):
++                    do_tile = True
++                else:
++                    model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
++                    free_memory = self.patcher.get_free_memory(self.device)
++                    batch_number = int(free_memory / max(1, memory_used))
++                    batch_number = max(1, batch_number)
++                    samples = None
++                    for x in range(0, pixel_samples.shape[0], batch_number):
++                        pixels_in = self.process_input(pixel_samples[x:x + batch_number]).to(self.vae_dtype)
++                        if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
++                            out = self.first_stage_model.encode(pixels_in, device=self.device)
++                        else:
++                            pixels_in = pixels_in.to(self.device)
++                            out = self.first_stage_model.encode(pixels_in)
++                        out = out.to(self.output_device).to(dtype=self.vae_output_dtype())
++                        if samples is None:
++                            samples = torch.empty((pixel_samples.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
++                        samples[x:x + batch_number] = out
+ 
+             except Exception as e:
+                 model_management.raise_non_oom(e)
+@@ -1239,7 +1276,19 @@ class VAE:
+                 elif self.latent_dim == 1 or self.extra_1d_channel is not None:
+                     samples = self.encode_tiled_1d(pixel_samples)
+                 else:
+-                    samples = self.encode_tiled_(pixel_samples)
++                    mem_shape = (pixel_samples.shape[0], pixel_samples.shape[1], min(pixel_samples.shape[2], 512), min(pixel_samples.shape[3], 512))
++                    model_management.load_models_gpu([self.patcher], memory_required=self.memory_used_encode(mem_shape, self.vae_dtype), force_full_load=self.disable_offload)
++                    retry_small_tile = False
++                    try:
++                        samples = self.encode_tiled_(pixel_samples)
++                    except Exception as e:
++                        if not model_management.is_directml_enabled():
++                            raise
++                        model_management.raise_non_oom(e)
++                        retry_small_tile = True
++                    if retry_small_tile:
++                        comfy.model_management.soft_empty_cache()
++                        samples = self.encode_tiled_(pixel_samples, tile_x=256, tile_y=256, overlap=64)
+ 
+         if self.format_encoded is not None:
+             samples = self.format_encoded(samples)
+@@ -1256,7 +1305,11 @@ class VAE:
+             else:
+                 pixel_samples = pixel_samples.unsqueeze(2)
+ 
+-        memory_used = self.memory_used_encode(pixel_samples.shape, self.vae_dtype)  # TODO: calculate mem required for tile
++        if dims == 2 and not self.handles_tiling and self.extra_1d_channel is None:
++            mem_shape = (pixel_samples.shape[0], pixel_samples.shape[1], min(pixel_samples.shape[2], tile_y or 512), min(pixel_samples.shape[3], tile_x or 512))
++        else:
++            mem_shape = pixel_samples.shape
++        memory_used = self.memory_used_encode(mem_shape, self.vae_dtype)
+         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+ 
+         args = {}
+@@ -1272,7 +1325,22 @@ class VAE:
+                 args.pop("tile_y")
+                 samples = self.encode_tiled_1d(pixel_samples, **args)
+             elif dims == 2:
+-                samples = self.encode_tiled_(pixel_samples, **args)
++                retry_small_tile = False
++                try:
++                    samples = self.encode_tiled_(pixel_samples, **args)
++                except Exception as e:
++                    tx = tile_x or 512
++                    ty = tile_y or 512
++                    if not model_management.is_directml_enabled() or (tx <= 256 and ty <= 256):
++                        raise
++                    model_management.raise_non_oom(e)
++                    retry_small_tile = True
++                if retry_small_tile:
++                    comfy.model_management.soft_empty_cache()
++                    tx = tile_x or 512
++                    ty = tile_y or 512
++                    ov = overlap if overlap is not None else 64
++                    samples = self.encode_tiled_(pixel_samples, tile_x=max(256, tx // 2), tile_y=max(256, ty // 2), overlap=min(ov, max(32, min(tx, ty) // 8)))
+             elif dims == 3:
+                 if self.handles_tiling:
+                     samples = self._encode_tiled_owned(pixel_samples, **self._owned_tiled_args(tile_x, tile_y, overlap, tile_t, overlap_t))
