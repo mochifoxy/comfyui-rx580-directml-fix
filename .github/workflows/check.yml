@@ -1,0 +1,28 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile \
+            comfy/model_management.py \
+            comfy/sd.py \
+            comfy/ldm/modules/attention.py \
+            comfy/ldm/modules/sub_quadratic_attention.py \
+            optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py
+
+      - name: Check patch file
+        run: git apply --stat comfyui_v0.28.0_directml.patch
