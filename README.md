@@ -1,6 +1,15 @@
-# ComfyUI v0.28.0 DirectML fixes
+# ComfyUI v0.28.0 DirectML Fix (AMD RX 580 / RX 400–500 Polaris)
 
-Small patch set for running ComfyUI with `--directml` on Windows, tested on an AMD Radeon RX 580 (8 GB).
+Cuts SDXL `1024x1024` sampling on an AMD Radeon RX 580 8 GB (`--directml` / `torch-directml` on Windows) from **`~15.8 s/it` to `~9.3 s/it`** (~41% faster, ~1.7x speedup) with visually identical output.
+Fixes hardcoded `1 GB` VRAM detection, `"not enough GPU video memory"` (`OOM`) handling, and includes an optional Impact Pack `FaceDetailer` OOM workaround.
+
+## As-is / No support
+
+I made this for my own Windows RX 580 setup with AI help while trying to fix `ComfyUI` `--directml` slowdowns and OOM crashes. While debugging the OOMs, the AI ran benchmarks and found the `k == 1024` softmax and `baddbmm` bottlenecks on DirectML — I didn't know about them beforehand.
+
+Everything here is shared **as-is, with no warranty and no technical support**. I'm not a PyTorch or DirectML developer and can't troubleshoot other people's drivers, hardware, or custom nodes. Back up your original files before copying anything and use at your own risk.
+
+## Tested environment
 
 Only tested on:
 - ComfyUI `v0.28.0` (note: ComfyUI removed `--directml` in `v0.46.0`)
@@ -9,7 +18,39 @@ Only tested on:
 - `torch-directml 0.2.5.dev240914`
 - AMD Radeon RX 580 8 GB on Windows
 
-DirectML-specific paths are gated behind `directml_enabled` / `is_directml_enabled()` / `lowvram_available`. The 2D tiled VAE `mem_shape` calculation in `comfy/sd.py` applies to all backends (replacing the upstream `#TODO`). The VRAM tier thresholds in code cover `<7.5 GB`, `≥7.5 GB`, and `≥9.5 GB` cards, but I only tested on an 8 GB RX 580.
+Intended for AMD Polaris cards (`RX 470`, `RX 480`, `RX 570`, `RX 580`, `RX 590` / `gfx803`) and other Windows GPUs still running `ComfyUI v0.28.0` with `--directml`. DirectML-specific paths are gated behind `directml_enabled` / `is_directml_enabled()` / `lowvram_available`. The 2D tiled VAE `mem_shape` calculation in `comfy/sd.py` applies to all backends (replacing the upstream `#TODO`). The VRAM tier thresholds in code cover `<7.5 GB`, `>=7.5 GB`, and `>=9.5 GB` cards, but I only tested on an 8 GB RX 580.
+
+## End-to-end A/B benchmark (RX 580 8 GB, SDXL 1024x1024)
+
+Same checkpoint (`waiIllustriousSDXL_v170`), VAE (`sdxl-vae-fp16-fix`), flags (`--directml --preview-method none --fp16-vae --cache-classic`), `euler`/`normal`, `cfg 5.5`, prompts, and seeds (`42` and `43`):
+
+| Metric | Stock `v0.28.0` | Patched `v0.28.0` | Difference |
+| --- | --- | --- | --- |
+| Reported VRAM | `1024 MiB` | `8135.84 MiB` | Real DXGI VRAM |
+| Text encoder device | `privateuseone:0` (GPU) | `cpu` | Keeps VRAM free for UNet |
+| Image 1 CLIP encode | `11.00 s` | `4.41 s` | `-6.59 s` (first load) |
+| Image 1 sampling (12 steps, seed 42) | `15.84 s/it` (`190 s`, call `201.14 s`) | `9.44 s/it` (`9.35 s/it` steady, `113 s`, call `118.35 s`) | **~41% faster** (`-82.79 s`) |
+| Image 1 VAE decode | `8.99 s` (non-tiled) | `22.33 s` (auto-tiled) | `+13.34 s` |
+| Image 2 CLIP encode | `1.47 s` | `4.57 s` | `+3.10 s` |
+| Image 2 sampling (4 steps, seed 43) | `15.88 s/it` (`63 s`, call `65.89 s`) | `9.27 s/it` (`37 s`, call `37.74 s`) | **~42% faster** (`-28.15 s`) |
+| Image 2 VAE decode | `8.83 s` (non-tiled) | `21.66 s` (auto-tiled) | `+12.83 s` |
+| Models loaded after decode | `['AutoencoderKL']` (SDXL evicted) | `['AutoencoderKL', 'SDXL', 'SDXLClipModel']` | SDXL stays loaded (`3079.18 MiB` free) |
+| Total wall time (both images) | `297.32 s` | `209.06 s` | **`-88.26 s`** |
+
+- **Output difference (Image 1):** `mean_abs = 1.363/255` (fp16 rounding + tiled VAE blending; visually identical).
+- **Tradeoff:** Tiled VAE decode is ~13 s slower per image than non-tiled, so the net win grows with step count (~`6.5 s/step` saved) and avoids unloading/reloading the UNet.
+
+### Microbenchmarks (RX 580 8 GB, fp16, warmed up)
+
+- `torch.baddbmm(torch.empty(1, 1, 1), q, kt, alpha=scale, beta=0)` vs `torch.bmm(q * scale, kt)`:
+  - `(16, 512, 64) x (16, 64, 1024)`: `6.40 ms` -> `1.72 ms`
+  - `(40, 512, 64) x (40, 64, 1024)`: `8.29 ms` -> `4.98 ms`
+  - `(20, 512, 64) x (20, 64, 4096)`: `14.33 ms` -> `7.59 ms`
+- `softmax(dim=-1)` on `(16, 512, 1024)` fp16:
+  - Raw: `90.04 ms`
+  - Padded `+1` with `torch.finfo(dtype).min` then sliced: `10.32 ms` (max diff `~1.5e-5` in fp16; `efficient_dot_product_attention` in fp32 matched CPU reference within `< 1e-4`, and `0.000000` on the no-mask test shape)
+
+Numbers will vary with driver version, card, and workflow.
 
 ## What changed
 
@@ -32,29 +73,6 @@ DirectML-specific paths are gated behind `directml_enabled` / `is_directml_enabl
   - Calculates 2D tiled VAE `memory_used` from tile dimensions (`64x64` latent decode / `512x512` pixel encode) instead of the full image size (skipping `handles_tiling` and `extra_1d_channel` VAEs).
   - On DirectML, goes straight to tiled VAE in `decode()` / `encode()` when current free VRAM (without unloading loaded models first) is below the full-image estimate + reserved VRAM.
   - Retries failed DirectML 2D tiled decode/encode with half-size tiles outside the `except` block so exception traceback references are released before `soft_empty_cache()`.
-
-## Measurements on RX 580 8 GB
-
-Microbenchmarks run directly on the RX 580 (PyTorch 2.4.1, `torch-directml 0.2.5.dev240914`, fp16, warmed up before timing):
-
-- `torch.baddbmm(torch.empty(1, 1, 1), q, kt, alpha=scale, beta=0)` vs `torch.bmm(q * scale, kt)`:
-  - `(16, 512, 64) x (16, 64, 1024)`: `6.40 ms` -> `1.72 ms`
-  - `(40, 512, 64) x (40, 64, 1024)`: `8.29 ms` -> `4.98 ms`
-  - `(20, 512, 64) x (20, 64, 4096)`: `14.33 ms` -> `7.59 ms`
-- `softmax(dim=-1)` on `(16, 512, 1024)` fp16:
-  - Raw: `90.04 ms`
-  - Padded `+1` with `torch.finfo(dtype).min` then sliced: `10.32 ms` (max diff `~1.5e-5` in fp16; `efficient_dot_product_attention` in fp32 matched CPU reference within `< 1e-4`, and `0.000000` on the no-mask test shape)
-- End-to-end A/B comparison on the same RX 580 8 GB (`waiIllustriousSDXL_v170`, `sdxl-vae-fp16-fix`, `--fp16-vae`, `1024x1024`, `euler`/`normal`, `cfg 5.5`, same prompts & seeds):
-  - **Stock `v0.28.0` (unpatched):** reported `1024 MiB` VRAM, put text encoder on GPU, evicted `SDXL` on VAE decode.
-    - Image 1 (12 steps, seed 42): `11.00 s` CLIP, `15.84 s/it` (`190 s` sampling, `201.14 s` total call), `8.99 s` non-tiled VAE decode.
-    - Image 2 (4 steps, seed 43): `1.47 s` CLIP, `15.88 s/it` (`63 s` sampling, `65.89 s` total call), `8.83 s` non-tiled VAE decode.
-  - **Patched `v0.28.0`:** reported `8135.84 MiB` VRAM, put text encoder on CPU, kept `SDXL` loaded across VAE decode (`3079.18 MiB` free VRAM after both runs).
-    - Image 1 (12 steps, seed 42): `4.41 s` CLIP, `9.44 s/it` (`113 s` sampling, `9.35 s/it` steady, `118.35 s` total call), `22.33 s` auto-tiled VAE decode.
-    - Image 2 (4 steps, seed 43): `4.57 s` CLIP, `9.27 s/it` (`37 s` sampling, `37.74 s` total call), `21.66 s` auto-tiled VAE decode.
-  - **Output difference (Image 1):** `mean_abs = 1.363/255` (fp16 rounding + tiled VAE blending; visually identical).
-  - **Total wall time (both images):** `297.32 s` (stock) -> `209.06 s` (patched). Tiled VAE decode is ~13 s slower per image than non-tiled, so the net win grows with step count (~`6.5 s/step` saved) and avoids unloading/reloading the UNet.
-
-Numbers will vary with driver version, card, and workflow.
 
 ## Files
 
