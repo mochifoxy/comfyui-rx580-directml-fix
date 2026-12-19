@@ -108,3 +108,13 @@ What helps:
 1. Optional `core.py` file: based on **`ComfyUI-Impact-Pack v8.28.3`** — do not drop it blindly over a different Impact Pack version. It only modifies `enhance_detail` (not `enhance_detail_for_animatediff`). On DirectML it resizes/pads crops to `pad_size x pad_size` (where `pad_size` is `max_size` rounded down to a multiple of 64) using `replicate` padding, sets the padded region of `noise_mask` to `0` when `noise_mask` is provided, and slices back after decode. Because of replicate padding and down-rounding to 64, boundary pixels are not strictly lossless.
 2. Keep all `FaceDetailer` nodes on the same model/LoRA chain so the UNet is not unloaded and reloaded in the middle of a run.
 3. Use `--fp16-vae`, enable tiled VAE decode, and turn off browser hardware acceleration to free some VRAM.
+
+## License & Attribution
+
+This repository is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).
+
+It contains modified files derived from:
+- **ComfyUI** (`v0.28.0`, GPL-3.0) — `comfy/model_management.py`, `comfy/sd.py`, `comfy/ldm/modules/attention.py`, and `comfy/ldm/modules/sub_quadratic_attention.py` (original sub-quadratic attention implementation by Amin Rezaei / Alex Birch under the MIT license; upstream headers preserved).
+- **ComfyUI-Impact-Pack** (`v8.28.3`, GPL-3.0) — `optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py`.
+
+Modifications were made in December 2026 for Windows DirectML (`torch-directml`) compatibility and performance.
