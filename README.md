@@ -68,7 +68,7 @@ Numbers will vary with driver version, card, and workflow.
   - When `attn_scores.shape[-1] == 1024` on DirectML, pads the last dimension by 1 with `torch.finfo(attn_scores.dtype).min`, runs `softmax(dim=-1)`, and slices the extra element back off.
 - `comfy/ldm/modules/attention.py`
   - Caps `attention_sub_quad` memory budget and chunk sizes by total VRAM on DirectML: `>= 9.5 GB` -> 512 MB / `[1024, 512, 256]`, `>= 7.5 GB` -> 272 MB / `[512, 256]`, `< 7.5 GB` -> 160 MB / `[256]`.
-  - Falls back to `chunk_sizes[-1]` on DirectML when the loop does not match.
+  - Falls back to `chunk_sizes[-1]` on DirectML when the loop does not match, computes `kv_chunk_size` from `mem_free_total` (rounded down to multiples of `256`, clamped to `[256, 4096]` and `k_tokens`), and changes `kv_chunk_size == 1024` to `768`.
 - `comfy/sd.py`
   - Calculates 2D tiled VAE `memory_used` from tile dimensions (`64x64` latent decode / `512x512` pixel encode) instead of the full image size (skipping `handles_tiling` and `extra_1d_channel` VAEs).
   - On DirectML, goes straight to tiled VAE in `decode()` / `encode()` when current free VRAM (without unloading loaded models first) is below the full-image estimate + reserved VRAM.
@@ -86,11 +86,12 @@ Copy these files over your `ComfyUI/` folder, or apply `comfyui_v0.28.0_directml
 | `comfy/ldm/modules/sub_quadratic_attention.py` | `ComfyUI/comfy/ldm/modules/sub_quadratic_attention.py` |
 | `comfyui_v0.28.0_directml.patch` | Unified diff of the 4 core files above |
 
-Optional (Impact Pack `FaceDetailer` workaround):
+Optional (Impact Pack `FaceDetailer` and Impact Subpack hand-detection workarounds):
 
 | Repo path | Destination |
 | --- | --- |
 | `optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py` | `ComfyUI/custom_nodes/comfyui-impact-pack/modules/impact/core.py` |
+| `optional/custom_nodes/comfyui-impact-subpack/modules/subcore.py` | `ComfyUI/custom_nodes/comfyui-impact-subpack/modules/subcore.py` |
 
 ## Launch flags
 
@@ -116,5 +117,6 @@ This repository is licensed under the **GNU General Public License v3.0** — se
 It contains modified files derived from:
 - **ComfyUI** (`v0.28.0`, GPL-3.0) — `comfy/model_management.py`, `comfy/sd.py`, `comfy/ldm/modules/attention.py`, and `comfy/ldm/modules/sub_quadratic_attention.py` (original sub-quadratic attention implementation by Amin Rezaei / Alex Birch under the MIT license; upstream headers preserved).
 - **ComfyUI-Impact-Pack** (`v8.28.3`, GPL-3.0) — `optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py`.
+- **ComfyUI-Impact-Subpack** (`v1.3.5`, AGPL-3.0) — `optional/custom_nodes/comfyui-impact-subpack/modules/subcore.py` (in `inference_bbox`, passes `imgsz=1280` when `"hand"` is in `model.names.values()` and `max(image.size) >= 1280`; full AGPL-3.0 text in `optional/custom_nodes/comfyui-impact-subpack/LICENSE.txt`).
 
 Modifications were made in December 2026 for Windows DirectML (`torch-directml`) compatibility and performance.

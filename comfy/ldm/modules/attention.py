@@ -310,7 +310,14 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
             break
 
     if query_chunk_size is None:
-        query_chunk_size = chunk_sizes[-1] if dml else 512
+        if dml:
+            query_chunk_size = chunk_sizes[-1]
+            kv_budget = int(mem_free_total / (batch_x_heads * bytes_per_token * query_chunk_size * 4.0))
+            kv_chunk_size = min(k_tokens, max(256, min(4096, (kv_budget // 256) * 256)))
+            if kv_chunk_size == 1024:
+                kv_chunk_size = 768
+        else:
+            query_chunk_size = 512
 
     if mask is not None:
         if len(mask.shape) == 2:

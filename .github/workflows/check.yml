@@ -32,7 +32,8 @@ jobs:
             comfy/sd.py \
             comfy/ldm/modules/attention.py \
             comfy/ldm/modules/sub_quadratic_attention.py \
-            optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py
+            optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py \
+            optional/custom_nodes/comfyui-impact-subpack/modules/subcore.py
 
       - name: Check patch file
         run: git apply --stat comfyui_v0.28.0_directml.patch
