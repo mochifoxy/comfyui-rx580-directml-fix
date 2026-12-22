@@ -93,6 +93,19 @@ Optional (Impact Pack `FaceDetailer` and Impact Subpack hand-detection workaroun
 | `optional/custom_nodes/comfyui-impact-pack/modules/impact/core.py` | `ComfyUI/custom_nodes/comfyui-impact-pack/modules/impact/core.py` |
 | `optional/custom_nodes/comfyui-impact-subpack/modules/subcore.py` | `ComfyUI/custom_nodes/comfyui-impact-subpack/modules/subcore.py` |
 
+## Fresh install (Windows, Python 3.10)
+
+```bat
+git clone --branch v0.28.0 https://github.com/comfyanonymous/ComfyUI.git
+cd ComfyUI
+py -3.10 -m venv venv
+venv\Scripts\activate
+pip install torch-directml torchaudio==2.4.1 -r requirements.txt
+git apply path\to\comfyui_v0.28.0_directml.patch
+```
+
+Pinning `torchaudio==2.4.1` matters: `torch-directml 0.2.5.dev240914` pins `torch==2.4.1` and `torchvision==0.19.1`, but does not constrain `torchaudio`, so without the pin `pip` resolves an incompatible newer `torchaudio` (e.g. `2.11.0`).
+
 ## Launch flags
 
 ```bat
